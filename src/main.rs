@@ -101,6 +101,33 @@ enum Commands {
         action: AutoAction,
     },
 
+    /// List every session in every other tool's own session list, without
+    /// copying it. Each entry points to the real session, the AI loads it
+    /// when you continue, and new turns go back to it
+    #[command(name = "link")]
+    Link {
+        /// Show what would change without writing anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Stay running and keep the lists current as sessions change
+        #[arg(long, conflicts_with = "dry_run")]
+        watch: bool,
+
+        /// Only sessions of this folder, once: later sessions are not added
+        /// on their own
+        #[arg(long, conflicts_with = "watch")]
+        project: Option<String>,
+    },
+
+    /// Take the entries `link` added out of every tool's list
+    #[command(name = "unlink")]
+    Unlink {
+        /// Show what would be removed without removing it
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Show drift between what agentbridge wrote and what is on disk now
     #[command(name = "status")]
     Status,
@@ -297,6 +324,8 @@ fn main() {
         }
         Some(Commands::Pull { dry_run, auto_merge }) => cmd_pull(dry_run, auto_merge),
         Some(Commands::Auto { action }) => cmd_auto(&registry, action),
+        Some(Commands::Link { dry_run, watch, project }) => cmd_link(&registry, dry_run, watch, project),
+        Some(Commands::Unlink { dry_run }) => cmd_unlink(&registry, dry_run),
         Some(Commands::Status) => cmd_status(),
         Some(Commands::Unsync { dry_run, project, session }) => cmd_unsync(dry_run, project, session),
         Some(Commands::Info) => cmd_info(&registry),
@@ -396,6 +425,101 @@ fn cmd_mcp_writeback(registry: &agentbridge::connector::Registry, dry_run: bool)
     print_writeback(&report, &mut std::io::stdout());
     if report.written.is_empty() && report.waiting.is_empty() && report.errors.is_empty() && !report.busy {
         println!("Nothing to write back: no session continued another one since the last run.");
+    }
+}
+
+fn cmd_link(registry: &agentbridge::connector::Registry, dry_run: bool, watch: bool, project: Option<String>) {
+    use agentbridge::{mcp_install::tool_is_open, pointer};
+    let project = project.map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+    if !dry_run
+        && project.is_none()
+        && let Err(e) = pointer::enable() {
+        eprintln!("cannot write to {}: {}", agentbridge::sync::data_dir().display(), e);
+        std::process::exit(1);
+    }
+    let pass = || {
+        if !dry_run {
+            print_writeback(&agentbridge::writeback::run(registry, false, &tool_is_open), &mut std::io::stdout());
+        }
+        pointer::refresh(registry, project.as_deref(), dry_run, &tool_is_open)
+    };
+    let mut report = pass();
+    print_links(&report, true, &mut std::io::stdout());
+    if !watch {
+        if !dry_run {
+            if project.is_none() {
+                println!("Tools with agentbridge's MCP server keep this current when they start and close. For live updates: agentbridge link --watch");
+            }
+            println!("Undo with: agentbridge unlink");
+        }
+        return;
+    }
+    println!("Watching for new sessions. Ctrl+C to stop.");
+    let mut last = agentbridge::auto::fingerprint_digest(registry);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if !pointer::enabled() {
+            println!("Links were turned off by unlink; stopping.");
+            return;
+        }
+        let now = agentbridge::auto::fingerprint_digest(registry);
+        if now != last || !report.waiting.is_empty() || report.busy {
+            report = pass();
+            print_links(&report, false, &mut std::io::stdout());
+            last = agentbridge::auto::fingerprint_digest(registry);
+        }
+    }
+}
+
+/// `full` also says what is waiting and when nothing changed; a repeating
+/// caller leaves that out.
+fn print_links(report: &agentbridge::pointer::LinkReport, full: bool, out: &mut dyn std::io::Write) {
+    use agentbridge::mcp_install::display_name;
+    let tag = if report.dry_run { "[dry-run] " } else { "" };
+    for (verb, counts) in [("added", &report.created), ("updated", &report.updated), ("removed", &report.removed)] {
+        for (tool, n) in counts {
+            let _ = writeln!(out, "{}{}: {} {}", tag, display_name(tool), verb, n);
+        }
+    }
+    for e in &report.errors {
+        let _ = writeln!(out, "! {}", e);
+    }
+    if !full {
+        return;
+    }
+    if report.busy {
+        let _ = writeln!(out, "another agentbridge run is writing; try again in a moment");
+    } else if !report.changed() && report.waiting.is_empty() && report.errors.is_empty() {
+        let _ = writeln!(out, "Every list is already current.");
+    }
+    for (tool, n) in &report.waiting {
+        let _ = writeln!(out, "waiting: {} change(s) for {} until it is closed", n, display_name(tool));
+    }
+    for tool in &report.unsupported {
+        let why = if tool == "antigravity" { "only its IDE is installed here, and only its CLI's list can be added to" } else { "it has no session store yet" };
+        let _ = writeln!(out, "{}: nothing added, {}. Its own sessions still show in the other tools.", display_name(tool), why);
+    }
+    if report.continued > 0 {
+        let _ = writeln!(out, "{} continued entries left as they are", report.continued);
+    }
+}
+
+fn cmd_unlink(registry: &agentbridge::connector::Registry, dry_run: bool) {
+    use agentbridge::mcp_install::tool_is_open;
+    // Turns made in an entry reach their session before the entry goes.
+    print_writeback(&agentbridge::writeback::run(registry, dry_run, &tool_is_open), &mut std::io::stdout());
+    let report = agentbridge::pointer::unlink(dry_run, &tool_is_open);
+    println!("{} {} entries", if dry_run { "[dry-run] would remove" } else { "removed" }, report.removed.len());
+    print_kept(&report.kept);
+}
+
+fn print_kept(kept: &[(PathBuf, String)]) {
+    let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (_, w) in kept {
+        *why.entry(w).or_default() += 1;
+    }
+    for (w, n) in why {
+        println!("kept {} entries: {}. Run it again later to remove them", n, w);
     }
 }
 
@@ -501,6 +625,16 @@ fn cmd_writeback_after_server(registry: &agentbridge::connector::Registry) {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 use std::io::Write;
                 let _ = writeln!(f, "{} {}", chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), String::from_utf8_lossy(&line).trim_end().replace('\n', "\n  "));
+            }
+        }
+        // Then the lists, so a session made in one tool is in the others the
+        // next time they are opened.
+        if agentbridge::pointer::enabled() {
+            let report = agentbridge::pointer::refresh(registry, None, false, &agentbridge::mcp_install::tool_is_open);
+            if !report.errors.is_empty()
+                && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(agentbridge::sync::data_dir().join("writeback.log"))
+            {
+                print_links(&report, false, &mut f);
             }
         }
     };
@@ -1209,6 +1343,10 @@ fn cmd_sync(
 }
 
 fn cmd_unsync(dry_run: bool, project: Option<String>, sessions: Vec<String>) {
+    if project.is_none() && sessions.is_empty() && !agentbridge::pointer::rows().is_empty() {
+        // Turns made in a pointer reach their session before it goes.
+        print_writeback(&agentbridge::writeback::run(&connectors::all(), dry_run, &agentbridge::mcp_install::tool_is_open), &mut std::io::stdout());
+    }
     let filter = agentbridge::sync::UnsyncFilter {
         // The same resolution `sync --project` applies, so the two agree on
         // what a folder is called. A folder already deleted is taken as given.
@@ -1222,6 +1360,10 @@ fn cmd_unsync(dry_run: bool, project: Option<String>, sessions: Vec<String>) {
         ("removed", "removed agentbridge's entry from", "took written back turns out of")
     };
     println!("{} {} session copies", copies, report.removed.len());
+    if report.pointers_removed > 0 {
+        println!("{} {} list entries", copies, report.pointers_removed);
+    }
+    print_kept(&report.pointers_kept);
     if !report.settings_restored.is_empty() {
         println!("{} {} settings file(s)", settings, report.settings_restored.len());
     }

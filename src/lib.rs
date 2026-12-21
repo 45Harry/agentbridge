@@ -11,5 +11,6 @@ pub mod mcp;
 pub mod mcp_install;
 pub mod model;
 pub mod opencode_write;
+pub mod pointer;
 pub mod sync;
 pub mod writeback;

@@ -397,6 +397,9 @@ impl SessionConverter for CodexCliConverter {
                     "cli_version": CODEX_CLI_VERSION,
                     "source": "cli",
                     "thread_source": "user",
+                    // The picker shows only sessions of the provider in use
+                    // (seen live, 0.114: without it the session is hidden).
+                    "model_provider": crate::codex_write::MODEL_PROVIDER,
                     // A rollout has no title to carry the cross-tool label,
                     // so the copy names its origin here. Sync reads this back
                     // to know it must never treat the file as a source.
