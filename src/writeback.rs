@@ -50,7 +50,7 @@ pub fn is_read_call(name: &str) -> bool {
 
 /// Any of agentbridge's own MCP tools. Their calls and outputs are never
 /// written back: the origin must not grow by its own content.
-fn is_agentbridge_tool(name: &str) -> bool {
+pub(crate) fn is_agentbridge_tool(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains("agentbridge") && (n.ends_with("read_session") || n.ends_with("list_sessions"))
 }
@@ -83,7 +83,7 @@ fn result_text(v: &Value) -> String {
 }
 
 /// A turn worth carrying: something was said or a tool was used.
-fn says_something(m: &Message) -> bool {
+pub(crate) fn says_something(m: &Message) -> bool {
     let text = m.text.as_deref().unwrap_or("");
     let has_text = !text.trim().is_empty() && !crate::label::is_bookkeeping(text);
     has_text || m.tool_name.is_some() || m.tool_input.is_some() || m.tool_result.is_some()
@@ -104,11 +104,11 @@ fn key(tool: &str, id: &str) -> String {
     format!("{}:{}", tool, id)
 }
 
-/// The turns of `session` that are new work after its last `read_session`.
-/// `None` when it read no session.
-fn after_last_read(session: &Session, written: &HashSet<String>) -> Option<(String, Option<String>, Vec<Message>)> {
+/// The last `read_session` in `session`: the index just past its result, and
+/// what it read.
+fn last_read(session: &Session) -> Option<(usize, (String, Option<String>))> {
     let msgs = &session.messages;
-    let (call_idx, (origin_id, origin_tool)) = msgs
+    let (call_idx, target) = msgs
         .iter()
         .enumerate()
         .rev()
@@ -119,7 +119,18 @@ fn after_last_read(session: &Session, written: &HashSet<String>) -> Option<(Stri
         .position(|m| m.role == Role::Tool && m.tool_name.as_deref().is_none_or(is_read_call))
         .map(|p| call_idx + 1 + p + 1)
         .unwrap_or(call_idx + 1);
-    let turns = msgs[start..]
+    Some((start, target))
+}
+
+pub(crate) fn end_of_last_read(session: &Session) -> Option<usize> {
+    last_read(session).map(|(end, _)| end)
+}
+
+/// The turns of `session` that are new work after its last `read_session`.
+/// `None` when it read no session.
+fn after_last_read(session: &Session, written: &HashSet<String>) -> Option<(String, Option<String>, Vec<Message>)> {
+    let (start, (origin_id, origin_tool)) = last_read(session)?;
+    let turns = session.messages[start..]
         .iter()
         .filter(|m| !m.tool_name.as_deref().is_some_and(is_agentbridge_tool))
         .filter(|m| says_something(m))
@@ -208,6 +219,29 @@ fn find_row<'r>(rows: &'r [LinkRecord], origin: &IndexEntry, cont: &IndexEntry) 
     })
 }
 
+/// The last ordinal of a continuation already written into this origin.
+pub(crate) fn written_upto(origin_tool: &str, origin_id: &str, cont_tool: &str, cont_id: &str) -> Option<u64> {
+    rows()
+        .iter()
+        .find(|r| r.target_provider == origin_tool && r.session_id == origin_id && r.source_provider == cont_tool && r.cache.as_os_str() == cont_id)
+        .and_then(|r| written_of(r).upto_ordinal)
+}
+
+/// Forget the write back rows of these continuations (tool, id), so `unsync`
+/// leaves their turns in the origins. For pointers that are being removed:
+/// the origin is then the only place those turns are.
+pub(crate) fn settle(conts: &HashSet<(String, String)>) {
+    let all = rows();
+    let left: Vec<LinkRecord> = all
+        .iter()
+        .filter(|r| !conts.contains(&(r.source_provider.clone(), r.cache.to_string_lossy().to_string())))
+        .cloned()
+        .collect();
+    if left.len() != all.len() {
+        let _ = crate::sync::write_manifest_kind(KIND_WRITEBACK, &left);
+    }
+}
+
 fn turn_id(origin: &IndexEntry, cont: &IndexEntry, ordinal: u64, note: bool) -> uuid::Uuid {
     let name = format!(
         "{}:{}:{}:{}:{}{}",
@@ -276,6 +310,25 @@ fn plan(registry: &Registry) -> Plan {
         if let Some((origin_id, origin_tool, turns)) = after_last_read(&session, &written) {
             conts.insert(key(&e.provider, &e.id), Continuation { entry: e.clone(), origin_id, origin_tool, turns });
         }
+    }
+
+    // A pointer someone continued: its origin is the session it stands for,
+    // whatever else was read in it.
+    let pointers: HashMap<(String, String), LinkRecord> = crate::pointer::rows()
+        .into_iter()
+        .map(|r| ((r.target_provider.clone(), r.cache.to_string_lossy().to_string()), r))
+        .collect();
+    for e in &index.entries {
+        let Some(r) = pointers.get(&(e.provider.clone(), e.id.clone())) else { continue };
+        if !crate::pointer::touched(r) {
+            continue;
+        }
+        let Ok(session) = crate::mcp::load_entry(registry, e) else { continue };
+        let turns = crate::pointer::turns_of(&session, &crate::pointer::pointer_of(r).keys);
+        conts.insert(
+            key(&e.provider, &e.id),
+            Continuation { entry: e.clone(), origin_id: r.session_id.clone(), origin_tool: Some(r.source_provider.clone()), turns },
+        );
     }
 
     // Each continuation's direct origin, resolved the way read_session

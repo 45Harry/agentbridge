@@ -75,6 +75,8 @@ output.
 | `init`, `ls`, `info` | Discover and list sessions and detected tools (read only) |
 | `resume <id> <tool>` | Copy one session into one tool, for a true native resume |
 | `inject <tool> <ids...>`, `start <tool>` | Start a tool with context from other sessions |
+| `link` | List every session in every other tool's own list, without copying it (`--watch` to keep it live) |
+| `unlink` | Take those entries out again |
 | `unsync` | Remove everything agentbridge created |
 | `sync`, `pull`, `status`, `auto` | The old copy based sync. Replaced by `mcp install`; removed in the next release |
 

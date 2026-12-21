@@ -36,6 +36,39 @@ since that directly informs the scope of M4/M5.
   revisiting for M5's copy-based shim (target session may need a fresh ID to
   avoid colliding with the original).
 
+### Live view probe (spec 0002, AC-0), 2026-12-21
+
+**Against:** the real `2.1.353 (Claude Code)` on Linux, with a fake `HOME`, a
+sandboxed `CLAUDE_CONFIG_DIR`, synthetic sessions, and a fake API on localhost.
+**Result: symlinked views fail the gate, because the picker does not list them.**
+
+- **Listing: symlinks are skipped.** `claude --resume` listed an ordinary file
+  and none of the symlinks beside it, neither into a FUSE mount nor to an
+  ordinary file. It made no call to the mount. A symlinked project folder was
+  not listed under "all projects" either.
+- **Listing: FUSE itself is fine.** With the mount placed directly on the
+  project folder, so views are regular files, every view was listed. The picker
+  read the first 64 KB, and the last 64 KB of a larger file.
+- **Opening works, even through a symlink.** `claude --resume <id>` showed the
+  whole history, and a 600 turn view reached the model complete.
+- **Writing is append only.** Every write (40 checked with a true size) used `O_APPEND`,
+  landed exactly at the end and ended in a newline. `/rename` appends too. No
+  truncate, rename or unlink. It does set the mtime, so `setattr` without a size
+  must succeed.
+- **The size must be true.** With size 0 the picker shows "0 bytes", and on
+  continue Claude Code appended every origin turn again as `api-request-blob`
+  records (1.5 MB for a 1.5 MB view), which is a copy. The kernel also sends
+  `O_APPEND` writes with offset 0, so an "offset equals the end" check would
+  refuse them all.
+- **Tails hold more than turns:** `attachment`, `api-request-blob`,
+  `cost-state` and other records; about 140 KB for one short `-p` turn.
+- **Mount down:** links dangle, the tool's own sessions still list, and resuming
+  a view by id says `No conversation found with session ID`.
+- A session last continued with `claude -p` (`entrypoint: sdk-cli`) is not
+  listed, whether or not it is a view.
+
+Not tested: Codex, and passing a user's own sessions through a mount.
+
 ## 2. Codex CLI
 
 **Last verified:** against `codex-cli 0.146.0`, on 2026-07-30, macOS.
@@ -69,6 +102,15 @@ since that directly informs the scope of M4/M5.
     local/oss provider (`--oss`/`--local-provider`) to avoid API cost.
 - `--all` on `resume`/`exec resume` disables cwd filtering — Codex already
   supports the cross-directory resume Claude Code lacks (per spec §1.3).
+
+### Codex 0.114 as a snap (live, 2026-12-21)
+
+- `CODEX_HOME` is the snap's revision folder; `~/snap/codex/current` points to it.
+- The first record has `id`, no `session_id`; `threads` has no `thread_source`
+  or `preview` column.
+- The picker finds a new rollout by itself and adds its `threads` row, but only
+  when the name ends in the uuid. It shows only sessions whose
+  `model_provider` is the one in use.
 
 ### ⛔ The rollout files are NOT the index (discovered 2026-07-31)
 

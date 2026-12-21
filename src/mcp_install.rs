@@ -83,7 +83,7 @@ fn env_dir(var: &str) -> Option<PathBuf> {
 pub fn settings_path(tool: &str) -> PathBuf {
     match tool {
         "claude-code" => env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(home).join(".claude.json"),
-        "codex-cli" => env_dir("CODEX_HOME").unwrap_or_else(|| home().join(".codex")).join("config.toml"),
+        "codex-cli" => crate::connectors::codex_cli::config_home().unwrap_or_default().join("config.toml"),
         "opencode" => {
             let dir = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("opencode");
             let jsonc = dir.join("opencode.jsonc");

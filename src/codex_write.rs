@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 pub const MARKER: &str = "agentbridge";
 
 /// Mirrors what Codex writes for its own sessions on the operator's machine.
-const MODEL_PROVIDER: &str = "openai";
+pub(crate) const MODEL_PROVIDER: &str = "openai";
 const APPROVAL_MODE: &str = "on-request";
 
 /// The picker truncates long titles; keep preview strings modest.
@@ -88,8 +88,8 @@ pub fn ensure_safe_to_write() -> Result<(), WriteError> {
 
 /// The live index. `None` when Codex has never run on this machine.
 pub fn state_db() -> Option<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let p = PathBuf::from(home).join(".codex").join("state_5.sqlite");
+    // The same folder the reader uses, or entries land in another index.
+    let p = crate::connectors::codex_cli::config_home()?.join("state_5.sqlite");
     p.exists().then_some(p)
 }
 
@@ -484,6 +484,13 @@ pub fn renamed_in_codex(home: &Path, thread_id: &str) -> Option<String> {
         .iter()
         .any(|n| crate::label::parse(n).is_some());
     (labeled_before && crate::label::parse(latest).is_none()).then(|| latest.clone())
+}
+
+/// Remove the row Codex itself made for a pointer's rollout. `id` is the
+/// pointer's own version 5 UUID, which Codex never generates.
+pub fn remove_thread(db: &Path, id: &str) -> Result<usize, WriteError> {
+    let conn = Connection::open(db).map_err(|e| WriteError::Sql(e.to_string()))?;
+    conn.execute("DELETE FROM threads WHERE id = ?1", [id]).map_err(|e| WriteError::Sql(e.to_string()))
 }
 
 /// Remove the `threads` rows agentbridge wrote for one rollout file.
