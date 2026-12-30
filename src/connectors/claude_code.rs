@@ -277,10 +277,14 @@ fn scan_file(path: &Path) -> ConnectorResult<Option<RawSession>> {
 
     // The last event, from the file's tail. Tools append for hours after the
     // first record, so the head alone would date every session by its start.
-    let last_event_at = crate::connectors::tail_records(path)
-        .iter()
-        .find_map(extract_cc_timestamp)
-        .or(timestamp);
+    let tail = crate::connectors::tail_records(path);
+    let last_event_at = tail.iter().find_map(extract_cc_timestamp).or(timestamp);
+    // A rename is appended at the end, and Claude Code writes the current name
+    // again there each time a session is resumed, so the tail has the name the
+    // picker shows. The head alone kept the first name forever (found live:
+    // a renamed session's entries in other tools kept the old name).
+    let named = |kind: &str| tail.iter().find(|v| v.get("type").and_then(|t| t.as_str()) == Some(kind)).and_then(|v| extract_cc_custom_title(kind, v));
+    let title = named("custom-title").or_else(|| named("agent-name")).or(title);
 
     Ok(Some(RawSession {
         id,
@@ -635,5 +639,19 @@ impl Connector for TestClaudeCode {
 
     fn inject(&self, _brief: &str, _dry_run: bool) -> ConnectorResult<InjectTarget> {
         Err(ConnectorError::Other(anyhow::anyhow!("inject not available in test connector")))
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// Regression: a scan must see the name a session was renamed to, not the
+    /// one it started with.
+    #[test]
+    fn test_scan_reads_the_latest_rename_from_the_tail() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-code/renamed-session.jsonl");
+        let raw = scan_file(&path).unwrap().unwrap();
+        assert_eq!(raw.title.as_deref(), Some("Final rename"));
     }
 }

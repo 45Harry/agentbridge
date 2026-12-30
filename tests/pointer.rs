@@ -79,6 +79,8 @@ impl Fake {
             .unwrap();
         fs::create_dir_all(f.claude_path().parent().unwrap()).unwrap();
         fs::write(f.claude_path(), f.claude_turn(0, "user", "make checkout faster") + &f.claude_turn(1, "assistant", SECRET)).unwrap();
+        // What `agentbridge link` switches on first.
+        pointer::enable().unwrap();
         f
     }
 
@@ -263,7 +265,6 @@ fn an_entry_goes_when_its_session_is_deleted() {
 #[test]
 fn unlink_removes_every_entry_and_keeps_the_work() {
     let f = Fake::new();
-    pointer::enable().unwrap();
     f.link();
     f.continue_in_codex("add tests", "added three tests");
 
@@ -350,4 +351,97 @@ fn an_older_codex_session_keeps_its_real_id() {
     let index = agentbridge::index::discover(&connectors::all());
     let ids: Vec<&str> = index.entries.iter().filter(|e| e.provider == "codex-cli").map(|e| e.id.as_str()).collect();
     assert_eq!(ids, [id, id]);
+}
+
+/// Regression (live): Claude Code is open nearly all the time, and its entries
+/// never followed their session (renamed, newer, deleted) while it was.
+#[test]
+fn claude_code_entries_follow_their_session_while_it_is_open() {
+    let f = Fake::new();
+    let id = "019fc209-0000-7000-8000-000000000002";
+    let path = f.home().join(format!(".codex/sessions/2026/10/02/rollout-2026-10-02T08-00-00-{id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let meta = |extra: &str| line(json!({"timestamp":"2026-10-02T08:00:00.000Z","type":"session_meta","payload":{"id":id,"cwd":f.folder(),"source":"cli"}}))
+        + &line(json!({"timestamp":"2026-10-02T08:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"fix the login page"}}))
+        + extra;
+    fs::write(&path, meta("")).unwrap();
+    f.link();
+    let entry = || pointer::rows().into_iter().find(|r| r.target_provider == "claude-code").map(|r| r.dest);
+    let first = fs::read_to_string(entry().unwrap()).unwrap();
+    let claude_open = |t: &str| t == "claude-code";
+
+    // Newer activity: rewritten in place, with the same record ids.
+    fs::write(&path, meta(&line(json!({"timestamp":"2026-10-05T08:00:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}})))).unwrap();
+    let r = pointer::refresh(&connectors::all(), None, false, &claude_open);
+    assert_eq!(r.updated.get("claude-code"), Some(&1), "{r:?}");
+    let ids = |t: &str| t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?.get("uuid").cloned()).collect::<Vec<_>>();
+    let second = fs::read_to_string(entry().unwrap()).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(ids(&first), ids(&second));
+
+    // Opened but not typed in: Claude Code's own records stay, after ours,
+    // and its old name record goes (regression, scenario run with the real
+    // Claude Code: such an entry never followed its session again).
+    let opened = second.clone() + &line(json!({"type":"custom-title","customTitle":"old name"})) + &line(json!({"type":"mode","mode":"normal","parentUuid":"x"}));
+    fs::write(entry().unwrap(), &opened).unwrap();
+    fs::write(&path, meta(&line(json!({"timestamp":"2026-10-05T09:00:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"again"}})))).unwrap();
+    let r = pointer::refresh(&connectors::all(), None, false, &claude_open);
+    assert_eq!(r.updated.get("claude-code"), Some(&1), "{r:?}");
+    let third = fs::read_to_string(entry().unwrap()).unwrap();
+    assert!(third.ends_with(&line(json!({"type":"mode","mode":"normal","parentUuid":"x"}))), "{third}");
+    assert!(!third.contains("old name"));
+    let second = third;
+
+    // One someone typed in waits for Claude Code to close.
+    fs::write(entry().unwrap(), second.clone() + &line(json!({"type":"user","message":{"role":"user","content":"hi"}}))).unwrap();
+    fs::write(&path, meta(&line(json!({"timestamp":"2026-10-06T08:00:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"more"}})))).unwrap();
+    assert_eq!(pointer::refresh(&connectors::all(), None, false, &claude_open).continued, 1);
+
+    // An untouched one goes with its session, open or not.
+    let untouched = f.home().join(".codex/sessions/2026/10/03");
+    fs::create_dir_all(&untouched).unwrap();
+    let other = "019fc209-0000-7000-8000-000000000003";
+    let other_path = untouched.join(format!("rollout-2026-10-03T08-00-00-{other}.jsonl"));
+    fs::write(&other_path, line(json!({"timestamp":"2026-10-03T08:00:00.000Z","type":"session_meta","payload":{"id":other,"cwd":f.folder(),"source":"cli"}}))
+        + &line(json!({"timestamp":"2026-10-03T08:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second"}}))).unwrap();
+    f.link();
+    let dest = pointer::rows().into_iter().find(|r| r.session_id == other && r.target_provider == "claude-code").unwrap().dest;
+    fs::remove_file(&other_path).unwrap();
+    pointer::refresh(&connectors::all(), None, false, &claude_open);
+    assert!(!dest.exists());
+}
+
+/// Regression (scenario run): `unlink` ran while `link --watch` was refreshing,
+/// and the refresh put the entries back.
+#[test]
+fn a_refresh_after_unlink_adds_nothing() {
+    let f = Fake::new();
+    pointer::enable().unwrap();
+    f.link();
+    pointer::unlink(false, &closed);
+    let r = pointer::refresh(&connectors::all(), None, false, &closed);
+    assert!(!r.changed() && pointer::rows().is_empty(), "{r:?}");
+    // `link --project` is a one off and works without the switch.
+    assert!(pointer::refresh(&connectors::all(), Some(Path::new(&f.folder())), false, &closed).changed());
+}
+
+/// Regression (scale run): every entry asked whether its tool was open, and
+/// each answer runs `pgrep`; `unlink` of 4,000 entries took a minute.
+#[test]
+fn whether_a_tool_is_open_is_asked_once_per_tool() {
+    let f = Fake::new();
+    f.link();
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = asked.clone();
+    let counting = move |_: &str| {
+        seen.set(seen.get() + 1);
+        false
+    };
+    fs::remove_file(f.claude_path()).unwrap();
+    pointer::refresh(&connectors::all(), None, false, &counting);
+    assert!(asked.get() <= 4 + 3, "{} checks", asked.get());
+    f.link();
+    asked.set(0);
+    pointer::unlink(false, &counting);
+    assert!(asked.get() <= 3, "{} checks", asked.get());
 }

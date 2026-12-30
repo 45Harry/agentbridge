@@ -198,6 +198,22 @@ pub(crate) fn turns_of(session: &Session, own: &[String]) -> Vec<Message> {
         .collect()
 }
 
+/// The records a tool added to an entry file after agentbridge's own, without
+/// its name records: those repeat the old name, and the last one wins.
+fn tool_records(r: &LinkRecord) -> Vec<u8> {
+    let Some(from) = pointer_of(r).bytes else { return Vec::new() };
+    let Ok(all) = fs::read(&r.dest) else { return Vec::new() };
+    let Some(added) = all.get(from as usize..) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in added.split_inclusive(|b| *b == b'\n').filter(|l| l.ends_with(b"\n")) {
+        let kind = serde_json::from_slice::<serde_json::Value>(line).ok().and_then(|v| v.get("type")?.as_str().map(str::to_string));
+        if !matches!(kind.as_deref(), Some("custom-title" | "agent-name")) {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
 /// The turns made in the pointer `r` records, read from its own store.
 /// `None` when it cannot be read.
 fn turns_in(r: &LinkRecord) -> Option<Vec<Message>> {
@@ -384,6 +400,11 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
             }
         }
     };
+    // A refresh that `--watch` or the MCP helper started must not bring back
+    // what `unlink` just removed (found in a scenario run: it did).
+    if !dry_run && only.is_none() && !enabled() {
+        return report;
+    }
     let index = discover(registry);
     let copies = CopyFilter::load();
     let natives: Vec<&IndexEntry> = index.entries.iter().filter(|e| !copies.is_copy(e)).collect();
@@ -441,7 +462,11 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
                     report.continued += 1;
                     continue;
                 }
-                if open[target] {
+                // An untouched entry file may change while its tool is open:
+                // its record ids stay the same, so nothing the tool holds goes
+                // stale. Claude Code is open nearly always, and its entries
+                // would otherwise never follow their session.
+                if open[target] && !is_file_tool(target) {
                     bump(&mut report.waiting, target);
                     continue;
                 }
@@ -470,6 +495,10 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
                 report.errors.push(format!("{}: nothing written: {}", display_name(target), e));
                 continue;
             }
+            // What the tool added to an entry it opened (no turns, or it would
+            // be continued) stays, after the new two turns: its records link
+            // onto ours, whose ids do not change.
+            let added = old.as_ref().filter(|r| is_file_tool(target) && touched(r)).map(tool_records);
             let (dest, id) = match write(target, &session, &folder) {
                 Ok(done) => done,
                 Err(e) => {
@@ -480,6 +509,11 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
             bump(if old.is_some() { &mut report.updated } else { &mut report.created }, target);
             if is_file_tool(target) {
                 p.bytes = fs::metadata(&dest).ok().map(|m| m.len());
+                if let Some(added) = added.filter(|a| !a.is_empty())
+                    && let Err(e) = fs::OpenOptions::new().append(true).open(&dest).and_then(|mut f| std::io::Write::write_all(&mut f, &added))
+                {
+                    report.errors.push(format!("{}: {}", dest.display(), e));
+                }
             }
             let new = record(origin, target, &folder, dest, id, &p);
             match at {
@@ -504,6 +538,7 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
     // Pointers whose origin is gone.
     let present: HashSet<(&str, &str)> = natives.iter().map(|e| (e.provider.as_str(), e.id.as_str())).collect();
     let mut keep = Vec::with_capacity(rows.len());
+    let mut open_now = Memo::new(is_open);
     for r in std::mem::take(&mut rows) {
         let origin_there = present.contains(&(r.source_provider.as_str(), r.session_id.as_str()))
             // A session that could not be read this time is not gone, and
@@ -516,7 +551,7 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
         } else if continued(&r) {
             report.continued += 1;
             keep.push(r);
-        } else if is_open(&r.target_provider) {
+        } else if open_now.get(&r.target_provider) && (r.target_provider != "claude-code" || touched(&r)) {
             bump(&mut report.waiting, &r.target_provider);
             keep.push(r);
         } else if dry_run {
@@ -538,6 +573,23 @@ pub fn refresh(registry: &Registry, only: Option<&Path>, dry_run: bool, is_open:
         save(&keep, &mut report);
     }
     report
+}
+
+/// "Is this tool open?", asked once per tool: each answer runs `pgrep`, and
+/// asked per entry it cost a minute for 4,000 entries.
+struct Memo<'a> {
+    check: &'a OpenCheck,
+    seen: HashMap<String, bool>,
+}
+
+impl<'a> Memo<'a> {
+    fn new(check: &'a OpenCheck) -> Self {
+        Self { check, seen: HashMap::new() }
+    }
+    fn get(&mut self, tool: &str) -> bool {
+        let check = self.check;
+        *self.seen.entry(tool.to_string()).or_insert_with(|| check(tool))
+    }
 }
 
 fn save(rows: &[LinkRecord], report: &mut LinkReport) {
@@ -581,11 +633,22 @@ pub struct UnlinkReport {
 /// added to an origin stay there: the pointer was their only other home.
 pub fn unlink(dry_run: bool, is_open: &OpenCheck) -> UnlinkReport {
     let mut report = UnlinkReport::default();
+    // Waits its turn behind a refresh, which could otherwise write back what
+    // this removes. Two minutes, then it goes ahead: a lock that old is far
+    // more likely a run that died.
+    let _lock = (!dry_run).then(|| {
+        (0..240).find_map(|_| crate::sync::acquire_run_lock().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            None
+        }))
+    });
     let rows = rows();
     if !dry_run {
         disable();
     }
     let mut keep = Vec::new();
+    let mut open_now = Memo::new(is_open);
+    let mut opencode = Vec::new();
     let mut settled: HashSet<(String, String)> = HashSet::new();
     for r in rows {
         let tool = r.target_provider.clone();
@@ -602,12 +665,18 @@ pub fn unlink(dry_run: bool, is_open: &OpenCheck) -> UnlinkReport {
         } else {
             None
         };
-        // Codex has indexed its entry by now, and that row goes with it.
-        let needs_closed = tool != "claude-code";
-        let why = why.or_else(|| (needs_closed && is_open(&tool)).then(|| format!("{} is open", display_name(&tool))));
+        // Codex has indexed its entry by now, and that row goes with it. A
+        // Claude Code entry is one file: an untouched one may go any time.
+        let needs_closed = tool != "claude-code" || touched(&r);
+        let why = why.or_else(|| (needs_closed && open_now.get(&tool)).then(|| format!("{} is open", display_name(&tool))));
         if let Some(why) = why {
             report.kept.push((r.dest.clone(), why));
             keep.push(r);
+            continue;
+        }
+        // OpenCode's rows go together below.
+        if tool == "opencode" {
+            opencode.push(r);
             continue;
         }
         if !dry_run && let Err(e) = erase(&r) {
@@ -617,6 +686,24 @@ pub fn unlink(dry_run: bool, is_open: &OpenCheck) -> UnlinkReport {
         }
         settled.insert((tool, id));
         report.removed.push(r.dest);
+    }
+    let ids: Vec<String> = opencode.iter().map(|r| r.cache.to_string_lossy().to_string()).collect();
+    match opencode.first() {
+        Some(first) if !dry_run => match crate::opencode_write::remove_many(&first.dest, &ids) {
+            Ok(_) => {
+                for r in opencode {
+                    settled.insert((r.target_provider.clone(), r.cache.to_string_lossy().to_string()));
+                    report.removed.push(r.dest);
+                }
+            }
+            Err(e) => {
+                for r in opencode {
+                    report.kept.push((r.dest.clone(), e.to_string()));
+                    keep.push(r);
+                }
+            }
+        },
+        _ => report.removed.extend(opencode.into_iter().map(|r| r.dest)),
     }
     if !dry_run && !settled.is_empty() {
         let _ = crate::sync::write_manifest_kind(KIND_POINTER, &keep);

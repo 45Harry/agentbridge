@@ -443,7 +443,16 @@ fn cmd_link(registry: &agentbridge::connector::Registry, dry_run: bool, watch: b
         }
         pointer::refresh(registry, project.as_deref(), dry_run, &tool_is_open)
     };
+    // Typed by a person, so it waits for the MCP helper's run to finish
+    // instead of giving up (found at scale: the helper often holds the lock).
     let mut report = pass();
+    for _ in 0..240 {
+        if !report.busy {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        report = pass();
+    }
     print_links(&report, true, &mut std::io::stdout());
     if !watch {
         if !dry_run {

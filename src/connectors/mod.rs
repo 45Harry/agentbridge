@@ -180,11 +180,9 @@ mod tests {
     /// what sync/pull actually use) must see the last rename, not the
     /// original `conversation_start` title.
     ///
-    /// `scan()` is a different story: it stops at the first record carrying
-    /// `cwd` (RawSession's contract is "cheap, no full-file read" — see
-    /// `model.rs`), so a rename recorded *after* that point is invisible to
-    /// it until `load()` is used. That only affects `agentbridge list`'s
-    /// display, not sync/pull-back, which always goes through `load()`.
+    /// `scan()` reads only the head and the last 64 KB, which is where a
+    /// rename lands, so it sees the last rename too. `link` titles entries
+    /// from the scan, so a stale name there was a stale name in every tool.
     #[test]
     fn test_claude_code_title_prefers_last_custom_title_record() {
         let registry = all_for_testing(&fixture_root());
@@ -192,7 +190,7 @@ mod tests {
 
         let results: Vec<_> = cc.scan().unwrap().filter_map(|r| r.ok()).collect();
         let raw = results.iter().find(|r| r.id == "renamed-session").expect("should find renamed-session");
-        assert_eq!(raw.title.as_deref(), Some("Original title"), "scan() stops at the first cwd, before the rename");
+        assert_eq!(raw.title.as_deref(), Some("Final rename"), "scan() reads the rename from the tail");
 
         let session = cc.load("renamed-session").unwrap();
         assert_eq!(session.title.as_deref(), Some("Final rename"), "load() reads the whole file, so it sees the rename");
