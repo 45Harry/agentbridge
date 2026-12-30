@@ -12,6 +12,7 @@ The whole crate. The library (`lib.rs` and the modules it lists) does discovery,
 | `mcp.rs` | The MCP server: JSON-RPC over stdio, `list_sessions`, `read_session`, copy filter, id resolution |
 | `mcp_install.rs` | `mcp install`/`uninstall`: settings editors per tool, backups, checked atomic writes, migration off copies |
 | `writeback.rs` | Detects continuations (`read_session` calls) and appends their turns to the origin chain; undo for `unsync` |
+| `pointer.rs` | `link`/`unlink`: the two turn entries that list a session in every other tool, their refresh, and which turns made in one belong to its origin |
 | `index.rs` | Discovery. Metadata plus a pointer to the source file, never a copy of the body |
 | `sync.rs` | Cache, hardlink fan out, manifest, `sync_into`, `pull_back`, `status`, `unsync` |
 | `convert.rs` | Writers for the Claude Code and Codex file formats, plus the brief builder |
@@ -37,7 +38,7 @@ The whole crate. The library (`lib.rs` and the modules it lists) does discovery,
 
 ## Gotchas
 
-- Manifest rows have a `kind` (`session`, `mcp-config`, `writeback`). `read_manifest()` returns session rows only; anything that rewrites the manifest goes through `write_session_rows` or `write_manifest_kind`, which keep the other kinds.
+- Manifest rows have a `kind` (`session`, `mcp-config`, `writeback`, `pointer`). `read_manifest()` returns session rows only; anything that rewrites the manifest goes through `write_session_rows` or `write_manifest_kind`, which keep the other kinds.
 - Nothing but protocol messages may reach stdout while `agentbridge mcp` runs. Log with `eprintln!`.
 - Generated JSONL must end with a newline. Without it, the tool's next record is appended onto the last line and corrupts the session.
 - Never `fs::copy` onto a destination that already shares the source's inode. It truncates the file before reading it.

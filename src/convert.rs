@@ -135,7 +135,10 @@ impl SessionConverter for ClaudeCodeConverter {
         let mut pending_tool_id: Option<String> = None;
 
         for msg in &session.messages {
-            let uuid = uuid::Uuid::new_v4().to_string();
+            // Derived, never random: the same session written twice keeps
+            // its record ids, so a tool that has the file open and appends to
+            // it still links onto a record that is there (`parentUuid`).
+            let uuid = uuid::Uuid::new_v5(&AGENTBRIDGE_NAMESPACE, format!("{}:{}:record", sid, msg.ordinal).as_bytes()).to_string();
             let ts = format_timestamp_z(msg.timestamp);
 
             // Fields every turn record carries, regardless of role.
@@ -397,6 +400,9 @@ impl SessionConverter for CodexCliConverter {
                     "cli_version": CODEX_CLI_VERSION,
                     "source": "cli",
                     "thread_source": "user",
+                    // The picker shows only sessions of the provider in use
+                    // (seen live, 0.114: without it the session is hidden).
+                    "model_provider": crate::codex_write::MODEL_PROVIDER,
                     // A rollout has no title to carry the cross-tool label,
                     // so the copy names its origin here. Sync reads this back
                     // to know it must never treat the file as a source.

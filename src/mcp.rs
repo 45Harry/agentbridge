@@ -337,7 +337,9 @@ impl CopyFilter {
     pub(crate) fn load() -> Self {
         let mut files = std::collections::HashSet::new();
         let mut rows = std::collections::HashSet::new();
-        for r in crate::sync::read_manifest().into_iter().filter(|r| r.is_session_copy()) {
+        // A pointer stands for a session listed elsewhere, so it is hidden
+        // exactly like a copy.
+        for r in crate::sync::read_manifest().into_iter().filter(|r| r.is_session_copy()).chain(crate::pointer::rows()) {
             if r.target_provider == "opencode" {
                 rows.insert((r.target_provider, r.cache.to_string_lossy().to_string()));
             } else {

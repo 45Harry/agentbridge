@@ -26,6 +26,10 @@ cargo run -- init
 cargo run -- mcp
 cargo run -- mcp install --dry-run
 
+# List every session in every other tool (no copies), and undo it
+cargo run -- link --dry-run
+cargo run -- unlink --dry-run
+
 # Test
 cargo test
 
@@ -48,7 +52,7 @@ Stored in `docs/specs/`. Format: `docs/specs/NNNN-title.md`. Older design record
 ## Rules
 
 - A tool's own session messages are never changed or removed. agentbridge only adds write back turns at the end (`src/writeback.rs`), records each one, backs up first, and never writes while that tool is open. Turns recovered by the old `pull` live in an overlay agentbridge owns (`~/.agentbridge/overlay`).
-- agentbridge writes no copy of a session. Sessions are read live through the MCP server (`agentbridge mcp`); `resume` is the one command that still makes a copy. `~/.agentbridge` holds only the manifest, the overlay of recovered turns, and small state files.
+- agentbridge writes no copy of a session. `link` adds a two turn entry (a pointer, `src/pointer.rs`) to each other tool's list; it names the session and holds none of its messages. Sessions are read live through the MCP server (`agentbridge mcp`); `resume` is the one command that still makes a copy. `~/.agentbridge` holds only the manifest, the overlay of recovered turns, and small state files.
 - Sync must be idempotent and deterministic. Ids are UUID v5 of the source id and paths come from the session's own start time. No random ids and no `Utc::now()` in names.
 - Everything agentbridge creates goes in the manifest, so `unsync` removes exactly that. Never `rm -rf ~/.agentbridge`; run `agentbridge unsync`.
 - Every command that writes supports `--dry-run`.

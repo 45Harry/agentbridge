@@ -654,6 +654,22 @@ pub fn remove_one(db: &Path, id: &str) -> Result<usize, WriteError> {
     .map_err(|e| WriteError::Sql(e.to_string()))
 }
 
+/// `remove_one` for many rows, in one transaction: one sync to disk instead of
+/// one per row (`unlink` of 2,000 entries took over a minute row by row).
+pub fn remove_many(db: &Path, ids: &[String]) -> Result<usize, WriteError> {
+    let mut conn = Connection::open(db).map_err(|e| WriteError::Sql(e.to_string()))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|e| WriteError::Sql(e.to_string()))?;
+    let tx = conn.transaction().map_err(|e| WriteError::Sql(e.to_string()))?;
+    let mut removed = 0;
+    for id in ids {
+        removed += tx
+            .execute("DELETE FROM session WHERE id = ?1 AND metadata LIKE ?2", params![id, format!("%{}%", MARKER)])
+            .map_err(|e| WriteError::Sql(e.to_string()))?;
+    }
+    tx.commit().map_err(|e| WriteError::Sql(e.to_string()))?;
+    Ok(removed)
+}
+
 /// The ids of every session row agentbridge inserted, read from the marker.
 /// Loop prevention uses this so those rows are never taken for sessions the
 /// user started in OpenCode, even when the manifest no longer lists them.

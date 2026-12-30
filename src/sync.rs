@@ -47,8 +47,9 @@ pub struct LinkRecord {
     pub title: Option<String>,
     /// What this row records: `"session"` (a session copy, every row written
     /// before spec 0001), `"mcp-config"` (an entry `mcp install` added to a
-    /// tool's settings file) or `"writeback"` (turns written back into an
-    /// origin session). Every reader filters by it.
+    /// tool's settings file), `"writeback"` (turns written back into an
+    /// origin session) or `"pointer"` (a two turn entry that stands for a
+    /// session of another tool). Every reader filters by it.
     #[serde(default = "session_kind")]
     pub kind: String,
     /// For `mcp-config` rows: the exact value agentbridge wrote under its key
@@ -78,6 +79,7 @@ pub struct LinkRecord {
 pub const KIND_SESSION: &str = "session";
 pub const KIND_MCP_CONFIG: &str = "mcp-config";
 pub const KIND_WRITEBACK: &str = "writeback";
+pub const KIND_POINTER: &str = "pointer";
 
 fn session_kind() -> String {
     KIND_SESSION.to_string()
@@ -239,7 +241,7 @@ fn append_overlay(session_id: &str, messages: &[crate::model::Message]) -> std::
     Ok(added)
 }
 
-fn load_materialized(target: &str, path: &Path, id: &str) -> Option<crate::model::Session> {
+pub(crate) fn load_materialized(target: &str, path: &Path, id: &str) -> Option<crate::model::Session> {
     match target {
         "claude-code" => crate::connectors::claude_code::load_file(path, id).ok(),
         "codex-cli" => {
@@ -555,6 +557,9 @@ pub struct UnsyncReport {
     /// Left alone because the inode no longer matches what we created.
     pub kept_foreign: Vec<PathBuf>,
     pub missing: usize,
+    /// Pointers removed, and those kept with the reason.
+    pub pointers_removed: usize,
+    pub pointers_kept: Vec<(PathBuf, String)>,
 }
 
 fn home() -> PathBuf {
@@ -693,7 +698,8 @@ pub fn claude_live_root() -> Option<PathBuf> {
 }
 
 /// OpenCode's database, when present.
-fn opencode_db() -> Option<PathBuf> {    let p = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+pub(crate) fn opencode_db() -> Option<PathBuf> {
+    let p = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         PathBuf::from(xdg).join("opencode").join("opencode.db")
     } else {
         home().join(".local").join("share").join("opencode").join("opencode.db")
@@ -1685,7 +1691,7 @@ fn target_dirs(project: &Path, session: &crate::model::Session) -> Vec<String> {
 /// Sources the Codex resume picker lists (INTERACTIVE_SESSION_SOURCES in the
 /// app-server, verified in codex 0.146 source). `exec` rollouts are indexed
 /// but never listed.
-fn interactive_source(source: Option<&str>) -> bool {
+pub(crate) fn interactive_source(source: Option<&str>) -> bool {
     matches!(source, Some("cli" | "vscode" | "atlas" | "chatgpt"))
 }
 
@@ -1871,7 +1877,12 @@ pub fn unsync(dry_run: bool) -> UnsyncReport {
 
 /// `unsync` with the "is this tool open" check supplied by the caller.
 pub fn unsync_with(dry_run: bool, is_open: &crate::mcp_install::OpenCheck) -> UnsyncReport {
+    // Pointers first: a continued one must keep the turns it added to its
+    // origin, which `writeback::unsync` below would take out.
+    let pointers = crate::pointer::unlink(dry_run, is_open);
     let mut report = unsync_sessions(dry_run);
+    report.pointers_removed = pointers.removed.len();
+    report.pointers_kept = pointers.kept;
     let settings = crate::mcp_install::uninstall(dry_run, is_open);
     for done in settings.removed {
         report.settings_restored.push(done.file);
@@ -1891,11 +1902,21 @@ pub fn unsync_with(dry_run: bool, is_open: &crate::mcp_install::OpenCheck) -> Un
 pub fn unsync_sessions(dry_run: bool) -> UnsyncReport {
     let mut report = UnsyncReport::default();
     let records = read_manifest();
+    // Pointers carry the same markers as copies. Where a tool still has some,
+    // its copies go one by one, so a pointer is never taken with them.
+    let pointers = crate::pointer::rows();
+    let has_pointers = |tool: &str| pointers.iter().any(|r| r.target_provider == tool);
+    let copies_in = |tool: &'static str| records.iter().filter(move |r| r.target_provider == tool);
 
     // OpenCode rows are removed by their marker, not by path.
     if !dry_run && records.iter().any(|r| r.target_provider == "opencode")
         && let Some(db) = opencode_db() {
             match crate::opencode_write::ensure_safe_to_write() {
+                Ok(()) if has_pointers("opencode") => {
+                    for r in copies_in("opencode") {
+                        let _ = crate::opencode_write::remove_one(&db, &materialized_id(r));
+                    }
+                }
                 Ok(()) => {
                     let _ = crate::opencode_write::remove_all(&db);
                 }
@@ -1910,6 +1931,11 @@ pub fn unsync_sessions(dry_run: bool) -> UnsyncReport {
         && records.iter().any(|r| r.target_provider == "codex-cli")
         && let Some(db) = crate::codex_write::state_db() {
             match crate::codex_write::ensure_safe_to_write() {
+                Ok(()) if has_pointers("codex-cli") => {
+                    for r in copies_in("codex-cli") {
+                        let _ = crate::codex_write::remove_rows_for_path(&db, &r.dest);
+                    }
+                }
                 Ok(()) => {
                     let _ = crate::codex_write::remove_all(&db);
                 }
@@ -1926,6 +1952,11 @@ pub fn unsync_sessions(dry_run: bool) -> UnsyncReport {
         && records.iter().any(|r| r.target_provider == "antigravity")
         && let Some(home) = crate::antigravity_write::store() {
             match crate::antigravity_write::ensure_safe_to_write() {
+                Ok(()) if has_pointers("antigravity") => {
+                    for r in copies_in("antigravity") {
+                        let _ = crate::antigravity_write::remove_one(&home, &materialized_id(r));
+                    }
+                }
                 Ok(()) => {
                     let _ = crate::antigravity_write::remove_all(&home);
                 }

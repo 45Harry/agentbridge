@@ -24,8 +24,16 @@ pub(crate) fn config_home() -> Option<PathBuf> {
         .or_else(default_codex_dir)
 }
 
+/// `~/.codex`, or the snap's own folder when only that one has sessions: the
+/// Codex snap sets `CODEX_HOME` to its revision folder for itself, so nothing
+/// it does ever reaches `~/.codex` (found live, snap 0.114). `current` is the
+/// name that survives an update.
 fn default_codex_dir() -> Option<PathBuf> {
-    dirs_home().map(|h| h.join(".codex"))
+    let home = dirs_home()?;
+    let plain = home.join(".codex");
+    let snap = home.join("snap/codex/current");
+    let only_snap = !plain.join("sessions").is_dir() && snap.join("sessions").is_dir();
+    Some(if only_snap { snap } else { plain })
 }
 
 fn dirs_home() -> Option<PathBuf> {
@@ -147,19 +155,13 @@ impl Iterator for CodexScanIter {
     }
 }
 
+/// The id in `rollout-<time>-<uuid>.jsonl`. The time holds dashes too, so the
+/// uuid is found by its length from the end, past agentbridge's folder tag.
 fn parse_codex_id_from_filename(name: &str) -> Option<String> {
-    let name = name.strip_prefix("rollout-")?;
-    let parts: Vec<&str> = name.splitn(2, '-').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let after_ts = parts[1];
-    if let Some(uuid_part) = after_ts.rsplitn(2, '-').last() {
-        let uuid_part = uuid_part.strip_suffix(".jsonl").unwrap_or(uuid_part);
-        Some(uuid_part.to_string())
-    } else {
-        None
-    }
+    let stem = name.strip_prefix("rollout-")?.trim_end_matches(".jsonl");
+    let stem = crate::convert::strip_dir_tag(stem);
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
+    uuid::Uuid::parse_str(id).is_ok().then(|| id.to_string())
 }
 
 fn parse_codex_timestamp(val: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -255,8 +257,9 @@ fn scan_codex_file(path: &Path) -> ConnectorResult<Option<RawSession>> {
         match event_type {
             "session_meta" => {
                 let payload = val.get("payload");
+                // Older versions (0.114) write only `id`.
                 let id = payload
-                    .and_then(|p| p.get("session_id"))
+                    .and_then(|p| p.get("session_id").or_else(|| p.get("id")))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .or_else(|| parse_codex_id_from_filename(&filename))

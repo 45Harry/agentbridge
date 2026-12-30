@@ -923,3 +923,82 @@ Found by the real run and fixed:
   `-c 'mcp_servers.agentbridge.default_tools_approval_mode="approve"'`.
 
 Tests 188 → 237.
+
+## 2026-12-21 — Every session in every tool's own list: pointers, not virtual files
+
+**Choice:** `agentbridge link` adds one real, two turn session (a pointer) per
+session to each other tool's store. It names the origin and tells the AI to
+load it with `read_session`. Turns made in it are written back to the origin.
+
+**Alternatives considered:** a FUSE folder serving each session live, linked
+into Claude Code and Codex (`docs/specs/0002-live-session-views/fuse-design.md`);
+an MCP only answer.
+
+**Rationale:** Claude Code's picker skips symlinks (probe in `CONNECTORS.md`),
+so views would need a mount over the user's own session folders. A tool's
+picker reads its own disk and never calls MCP, so MCP alone cannot add to it.
+
+**Cost accepted:** the old messages are not on screen when an entry is opened;
+the AI loads them on the first message.
+
+**Changed on the way:** a pointer's origin is always the session it stands for,
+and what was typed before the `read_session` call counts as new work there. A
+new pointer file may be created while its tool is open; everything else waits.
+Pointer databases are backed up once a day, newest two kept (OpenCode's is
+4 GB).
+
+**Verified:** real Claude Code 2.1.353 (sandbox, fake API: listed, opened,
+history loaded over MCP, turn written into the Codex origin 4 seconds later)
+and real OpenCode 1.19.6 (listed, exported, removed).
+
+**Live run on the real stores, same day** (one real session per tool in
+`~/agentbridge-livetest`, `link --project`):
+- Claude Code, Codex 0.114 and OpenCode each listed the others' sessions.
+- Claude Code answered the codewords only Codex and OpenCode were told. An
+  OpenCode fork of an entry did the same for Claude Code's.
+- Turns were written back into the Codex and OpenCode originals.
+- OpenCode's free models refuse an entry itself ("Free usage limit reached")
+  while a session of its own, or a fork of the entry, works at the same moment.
+  It looks like the gateway does not accept the id agentbridge gives a
+  session. Open.
+- Codex could not answer (inactive account). The Antigravity CLI is not logged
+  in, so it made no session and its list was not tested.
+
+Found by it and fixed:
+- The Codex snap keeps its sessions in `~/snap/codex/current`; it was not seen.
+- Codex 0.114 records `id`, not `session_id`; ids were cut out of the file name.
+- The Codex index was always `~/.codex`, whatever `CODEX_HOME` said.
+- Codex hid entries whose file name has the folder tag or whose first record
+  names no `model_provider`. Entries now use Codex's own naming and Codex
+  indexes them itself; agentbridge writes no row for them.
+
+## 2026-12-30 — `link`: what a thorough test run found
+
+Run: every test (252), the real data checks, a 32 step scenario run in a fake
+`HOME` checked with the real OpenCode and Claude Code binaries, 2,000 sessions
+for scale, and a rename on the real stores.
+
+Fixed, each with a regression test:
+- A Claude Code rename never reached the entries: the scan read the name from
+  the head only. It now reads the tail, where Claude Code writes the current
+  name on every resume.
+- Entries in Claude Code never followed their session, since Claude Code is
+  nearly always open. Its records now get ids derived from the session (the
+  writer used random ones, against the project rule), so an untouched entry
+  may be rewritten while it runs; one Claude Code only opened keeps the records
+  it added, after the new two turns.
+- `unlink` racing `link --watch`: the refresh put entries back. `unlink` now
+  takes the run lock, and a refresh stops once links are off.
+- `link` gave up when the MCP helper held the lock; it now waits.
+- `unlink` of 4,000 entries took 80 s: one `pgrep` per entry. Now once per
+  tool, and OpenCode rows go in one transaction: 1.6 s.
+
+Measured at 2,000 sessions: first `link` 23 s, an unchanged repeat 0.7 s,
+`list_sessions` 0.18 s (0.09 s before entries).
+
+Not changed:
+- An entry someone continued keeps its old name (it is never rewritten).
+- Two ignored checks fail on this machine for reasons outside the code:
+  `test_real_settings_files_round_trip_in_memory` expects no agentbridge entry
+  in the real settings, and the OpenCode continuation check gets "Unexpected
+  server error" from its default model.
